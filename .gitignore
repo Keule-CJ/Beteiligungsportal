@@ -1,0 +1,23 @@
+# Go build & test artifacts
+/welldone
+*.exe
+*.test
+*.out
+coverage.out
+
+# Local SQLite database & WAL files
+*.db
+*.db-wal
+*.db-shm
+/data/
+
+# Environment & secrets
+.env
+.env.*
+
+# IDE / OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
