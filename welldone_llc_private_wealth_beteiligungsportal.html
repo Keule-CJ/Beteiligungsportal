@@ -873,6 +873,7 @@
         <span id="role-badge" class="role-badge viewer">Viewer (Nur-Lesen)</span>
         <button type="button" id="btn-toggle-role" class="btn btn-sm btn-pos">Rolle wechseln</button>
         <button type="button" id="btn-change-pin" class="btn btn-sm admin-only">PIN ändern</button>
+        <button type="button" id="btn-change-user-pw" class="btn btn-sm admin-only" title="Basic-Auth-Passwort für Besucher ändern">User-Passwort</button>
 
         <button type="button" id="btn-export-json" class="btn btn-sm">JSON Export</button>
         <button type="button" id="btn-import-json" class="btn btn-sm admin-only">JSON Import</button>
@@ -1449,6 +1450,41 @@
     </div>
   </div>
 
+  <!-- Modal: Change Visitor Basic Auth User & Password -->
+  <div id="modal-user-password" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box narrow">
+      <div class="modal-hd">
+        <strong>Besucher-Passwort (Basic Auth) ändern</strong>
+        <button type="button" class="btn btn-sm" data-close-modal="modal-user-password">Schließen</button>
+      </div>
+      <form id="form-user-password" class="modal-bd">
+        <div class="field" style="margin-bottom:10px;">
+          <label for="upw-username">Benutzername (Basic Auth)</label>
+          <input type="text" id="upw-username" class="input" required autocomplete="username" />
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label for="upw-new">Neues Besucher-Passwort (mind. 4 Zeichen)</label>
+          <input type="password" id="upw-new" class="input" minlength="4" required autocomplete="new-password" />
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label for="upw-confirm">Neues Besucher-Passwort bestätigen</label>
+          <input type="password" id="upw-confirm" class="input" minlength="4" required autocomplete="new-password" />
+        </div>
+        <div class="field" style="margin-bottom:12px;">
+          <label for="upw-admin-pin">Aktuelles Admin-Passwort zur Bestätigung</label>
+          <input type="password" id="upw-admin-pin" class="input" required autocomplete="current-password" />
+        </div>
+        <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:12px;">
+          Gilt sofort für alle Besucher-Zugriffe. Offene Browser-Sitzungen werden beim nächsten Laden nach dem neuen Passwort gefragt.
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-sm" data-close-modal="modal-user-password">Abbrechen</button>
+          <button type="submit" class="btn btn-navy btn-sm">Speichern</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Modal: New Project / Direct Shareholder Contribution -->
   <div id="modal-new-project" class="modal-backdrop" role="dialog" aria-modal="true">
     <div class="modal-box">
@@ -2018,6 +2054,8 @@
       let pdetProjectId = null;
       let pdetRange = "ALL";
       let pinFlow = "UNLOCK";
+      let basicAuthEnabled = true;
+      let basicAuthUser = "welldone";
 
       function applyServerSnapshot(snap) {
         if (!snap || typeof snap !== "object" || !snap.state) return;
@@ -2054,7 +2092,7 @@
           data = null;
         }
         if (res.status === 401) {
-          if (url.indexOf("/api/auth/login") === -1 && url.indexOf("/api/auth/pin") === -1) {
+          if (url.indexOf("/api/auth/login") === -1 && url.indexOf("/api/auth/pin") === -1 && url.indexOf("/api/auth/user-password") === -1) {
             isAdmin = false;
             renderAll();
           }
@@ -2459,6 +2497,11 @@
           const showClear = Boolean(state.meta && state.meta.hasImportedData);
           clearImpBtn.style.display = showClear ? "inline-flex" : "none";
           clearImpBtn.disabled = !showClear;
+        }
+
+        const userPwBtn = document.getElementById("btn-change-user-pw");
+        if (userPwBtn) {
+          userPwBtn.style.display = basicAuthEnabled ? "" : "none";
         }
 
         const unsaved = Number(state.meta.unsavedChanges) || 0;
@@ -4094,6 +4137,50 @@
           }
         });
 
+        document.getElementById("btn-change-user-pw").addEventListener("click", function () {
+          if (!isAdmin || !basicAuthEnabled) return;
+          document.getElementById("upw-username").value = basicAuthUser || "welldone";
+          document.getElementById("upw-new").value = "";
+          document.getElementById("upw-confirm").value = "";
+          document.getElementById("upw-admin-pin").value = "";
+          openModal("modal-user-password");
+        });
+
+        document.getElementById("form-user-password").addEventListener("submit", async function (e) {
+          e.preventDefault();
+          if (!isAdmin) return;
+          const username = document.getElementById("upw-username").value.trim();
+          const newPass = document.getElementById("upw-new").value.trim();
+          const confirmPass = document.getElementById("upw-confirm").value.trim();
+          const adminPin = document.getElementById("upw-admin-pin").value;
+          if (!username || username.indexOf(":") !== -1) {
+            showToast("Bitte einen gültigen Benutzernamen ohne Doppelpunkt eingeben.");
+            return;
+          }
+          if (newPass.length < 4) {
+            showToast("Neues Passwort muss mindestens 4 Zeichen haben.");
+            return;
+          }
+          if (newPass !== confirmPass) {
+            showToast("Die neuen Passwörter stimmen nicht überein.");
+            return;
+          }
+          try {
+            const res = await apiJson("/api/auth/user-password", "POST", {
+              currentPin: adminPin,
+              username: username,
+              newPassword: newPass
+            });
+            if (res && res.basicAuthUser) {
+              basicAuthUser = res.basicAuthUser;
+            }
+            closeModal("modal-user-password");
+            showToast("Besucher-Passwort gespeichert.");
+          } catch (err) {
+            showToast(err.message || "Besucher-Passwort konnte nicht gespeichert werden.");
+          }
+        });
+
         // Area & Sub-Tabs
         document.querySelectorAll(".area-tab").forEach(function (tab) {
           tab.addEventListener("click", function () {
@@ -4639,6 +4726,12 @@
             apiJson("/api/state", "GET")
           ]);
           isAdmin = Boolean(results[0] && results[0].isAdmin);
+          if (results[0] && typeof results[0].basicAuthEnabled === "boolean") {
+            basicAuthEnabled = results[0].basicAuthEnabled;
+          }
+          if (results[0] && results[0].basicAuthUser) {
+            basicAuthUser = results[0].basicAuthUser;
+          }
           applyServerSnapshot(results[1]);
         } catch (err) {
           showToast("Serververbindung wird hergestellt...");

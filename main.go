@@ -56,6 +56,11 @@ func main() {
 			log.Printf("error closing store: %v", err)
 		}
 	}()
+	if basicAuth.Enabled {
+		if err := st.SeedBasicAuth(basicAuth.Username, basicAuth.Password); err != nil {
+			log.Fatalf("failed to initialize basic auth: %v", err)
+		}
+	}
 
 	authMgr := auth.NewManager(sessionSecret)
 	hub := sse.NewHub()

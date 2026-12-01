@@ -215,3 +215,153 @@ func TestAuthShareholderProjectCRUDAndPersistence(t *testing.T) {
 		t.Fatalf("expected persisted cash 1500 after 2500 deposit - 1000 project buy, got %v", st2.Snapshot().State.Cash.USD)
 	}
 }
+
+func TestChangeBasicAuthUserAndPasswordPersists(t *testing.T) {
+	ts, _, dir := setupTestServer(t)
+
+	jar, _ := cookiejar.New(nil)
+	transport := &basicAuthTransport{
+		base: http.DefaultTransport,
+		user: "portal",
+		pass: "visitor-password",
+	}
+	client := &http.Client{
+		Jar:       jar,
+		Transport: transport,
+	}
+
+	// Viewer cannot change visitor password
+	resp, err := client.Post(ts.URL+"/api/auth/user-password", "application/json", strings.NewReader(`{"currentPin":"testpin2026","username":"portal","newPassword":"new-visitor-pw"}`))
+	if err != nil {
+		t.Fatalf("post user-password as viewer failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 in viewer mode, got %d", resp.StatusCode)
+	}
+
+	// Login as admin
+	resp, err = client.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"pin":"testpin2026"}`))
+	if err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on admin login, got %d", resp.StatusCode)
+	}
+
+	// Reject wrong admin PIN
+	resp, err = client.Post(ts.URL+"/api/auth/user-password", "application/json", strings.NewReader(`{"currentPin":"wrongpin","username":"portal","newPassword":"new-visitor-pw"}`))
+	if err != nil {
+		t.Fatalf("post user-password wrong pin failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong currentPin, got %d", resp.StatusCode)
+	}
+
+	// Reject weak password and colon in username
+	resp, err = client.Post(ts.URL+"/api/auth/user-password", "application/json", strings.NewReader(`{"currentPin":"testpin2026","username":"portal","newPassword":"123"}`))
+	if err != nil {
+		t.Fatalf("post weak password failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for weak password, got %d", resp.StatusCode)
+	}
+	resp, err = client.Post(ts.URL+"/api/auth/user-password", "application/json", strings.NewReader(`{"currentPin":"testpin2026","username":"bad:user","newPassword":"new-visitor-pw"}`))
+	if err != nil {
+		t.Fatalf("post bad username failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for colon in username, got %d", resp.StatusCode)
+	}
+
+	// Update visitor username and password
+	resp, err = client.Post(ts.URL+"/api/auth/user-password", "application/json", strings.NewReader(`{"currentPin":"testpin2026","username":"guest","newPassword":"new-visitor-pw"}`))
+	if err != nil {
+		t.Fatalf("post user-password failed: %v", err)
+	}
+	var resBody struct {
+		OK            bool   `json:"ok"`
+		BasicAuthUser string `json:"basicAuthUser"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&resBody); err != nil {
+		t.Fatalf("decode user-password response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !resBody.OK || resBody.BasicAuthUser != "guest" {
+		t.Fatalf("unexpected user-password response: status=%d body=%+v", resp.StatusCode, resBody)
+	}
+
+	// Old Basic Auth credentials must immediately be rejected
+	resp, err = client.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatalf("get with old basic auth failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with old basic auth password, got %d", resp.StatusCode)
+	}
+
+	// New Basic Auth credentials must succeed
+	transport.user = "guest"
+	transport.pass = "new-visitor-pw"
+	resp, err = client.Get(ts.URL + "/api/auth/me")
+	if err != nil {
+		t.Fatalf("get /api/auth/me with new basic auth failed: %v", err)
+	}
+	var me struct {
+		IsAdmin          bool   `json:"isAdmin"`
+		BasicAuthEnabled bool   `json:"basicAuthEnabled"`
+		BasicAuthUser    string `json:"basicAuthUser"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&me); err != nil {
+		t.Fatalf("decode /api/auth/me: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !me.IsAdmin || !me.BasicAuthEnabled || me.BasicAuthUser != "guest" {
+		t.Fatalf("unexpected /api/auth/me after change: status=%d me=%+v", resp.StatusCode, me)
+	}
+
+	// Reopening store and server with original env/config preserves updated credentials
+	st2, secret2, err := store.Open(dir, "testpin2026", "")
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	hub2 := sse.NewHub()
+	defer hub2.CloseAll()
+	srv2 := server.New(st2, auth.NewManager(secret2), hub2, server.BasicAuthConfig{
+		Enabled:  true,
+		Username: "portal",
+		Password: "visitor-password",
+	}, []byte("<html><body>Welldone</body></html>"))
+	ts2 := httptest.NewServer(srv2)
+	defer ts2.Close()
+
+	oldClient := &http.Client{
+		Transport: &basicAuthTransport{base: http.DefaultTransport, user: "portal", pass: "visitor-password"},
+	}
+	resp, err = oldClient.Get(ts2.URL + "/api/state")
+	if err != nil {
+		t.Fatalf("get ts2 with old creds failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on restarted server for old creds, got %d", resp.StatusCode)
+	}
+
+	newClient := &http.Client{
+		Transport: &basicAuthTransport{base: http.DefaultTransport, user: "guest", pass: "new-visitor-pw"},
+	}
+	resp, err = newClient.Get(ts2.URL + "/api/state")
+	if err != nil {
+		t.Fatalf("get ts2 with new creds failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on restarted server for new creds, got %d", resp.StatusCode)
+	}
+}

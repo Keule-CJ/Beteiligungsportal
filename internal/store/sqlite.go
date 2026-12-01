@@ -1,12 +1,17 @@
 package store
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +28,13 @@ type Store struct {
 	db    *sql.DB
 	rev   int64
 	state portfolio.State
+
+	basicMu       sync.RWMutex
+	basicUser     string
+	basicPassHash string
+	basicCacheKey []byte
+	basicValidTag []byte
+	basicTagReady bool
 }
 
 func Open(dataDir, initialPin, envSessionSecret string) (*Store, string, error) {
@@ -210,6 +222,172 @@ func (s *Store) ChangeAdminPin(currentPin, newPin string) error {
 		return err
 	}
 	return s.setSetting("admin_pin_hash", newHash)
+}
+
+// SeedBasicAuth ensures visitor Basic Auth credentials are stored in SQLite (seeded once
+// from env/default if not already present) and loads them into memory.
+func (s *Store) SeedBasicAuth(defaultUser, defaultPass string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	user := strings.TrimSpace(defaultUser)
+	if user == "" {
+		user = "welldone"
+	}
+	pass := defaultPass
+	if strings.TrimSpace(pass) == "" {
+		pass = "welldone2026"
+	}
+
+	storedUser, err := s.getSetting("basic_auth_user")
+	if errors.Is(err, sql.ErrNoRows) {
+		if err := s.setSetting("basic_auth_user", user); err != nil {
+			return err
+		}
+		storedUser = user
+	} else if err != nil {
+		return err
+	}
+
+	storedHash, err := s.getSetting("basic_auth_pass_hash")
+	if errors.Is(err, sql.ErrNoRows) {
+		hash, err := auth.HashPassword(pass)
+		if err != nil {
+			return fmt.Errorf("hash initial basic auth password: %w", err)
+		}
+		if err := s.setSetting("basic_auth_pass_hash", hash); err != nil {
+			return err
+		}
+		storedHash = hash
+	} else if err != nil {
+		return err
+	}
+
+	s.basicMu.Lock()
+	defer s.basicMu.Unlock()
+	if len(s.basicCacheKey) == 0 {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return err
+		}
+		s.basicCacheKey = key
+	}
+	s.basicUser = storedUser
+	s.basicPassHash = storedHash
+	s.basicValidTag = nil
+	s.basicTagReady = false
+	return nil
+}
+
+func (s *Store) BasicAuthUsername() string {
+	s.basicMu.RLock()
+	defer s.basicMu.RUnlock()
+	return s.basicUser
+}
+
+// VerifyBasicAuth verifies visitor Basic Auth credentials against the persisted hash,
+// caching an ephemeral HMAC verifier after the first successful PBKDF2 verification.
+func (s *Store) VerifyBasicAuth(user, pass string) bool {
+	s.basicMu.RLock()
+	if s.basicTagReady {
+		tag := computeBasicTag(s.basicCacheKey, user, pass)
+		ok := subtle.ConstantTimeCompare(tag, s.basicValidTag) == 1
+		s.basicMu.RUnlock()
+		return ok
+	}
+	s.basicMu.RUnlock()
+
+	s.basicMu.Lock()
+	defer s.basicMu.Unlock()
+	if s.basicTagReady {
+		tag := computeBasicTag(s.basicCacheKey, user, pass)
+		return subtle.ConstantTimeCompare(tag, s.basicValidTag) == 1
+	}
+	userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(s.basicUser)) == 1
+	passMatch := auth.VerifyPassword(pass, s.basicPassHash)
+	if userMatch && passMatch {
+		s.basicValidTag = computeBasicTag(s.basicCacheKey, user, pass)
+		s.basicTagReady = true
+		return true
+	}
+	return false
+}
+
+// ChangeBasicAuth verifies currentAdminPin, updates visitor Basic Auth credentials in SQLite,
+// and immediately activates them in memory.
+func (s *Store) ChangeBasicAuth(currentAdminPin, newUser, newPassword string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	adminHash, err := s.getSetting("admin_pin_hash")
+	if err != nil {
+		return err
+	}
+	if !auth.VerifyPassword(currentAdminPin, adminHash) {
+		return auth.ErrInvalidPin
+	}
+
+	newHash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+
+	s.basicMu.RLock()
+	targetUser := s.basicUser
+	s.basicMu.RUnlock()
+	if trimmed := strings.TrimSpace(newUser); trimmed != "" {
+		targetUser = trimmed
+	}
+	if targetUser == "" {
+		targetUser = "welldone"
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, kv := range [][2]string{
+		{"basic_auth_user", targetUser},
+		{"basic_auth_pass_hash", newHash},
+	} {
+		if _, err := tx.Exec(
+			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			kv[0], kv[1],
+		); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	s.basicMu.Lock()
+	defer s.basicMu.Unlock()
+	if len(s.basicCacheKey) == 0 {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err == nil {
+			s.basicCacheKey = key
+		}
+	}
+	s.basicUser = targetUser
+	s.basicPassHash = newHash
+	if len(s.basicCacheKey) > 0 {
+		s.basicValidTag = computeBasicTag(s.basicCacheKey, targetUser, newPassword)
+		s.basicTagReady = true
+	} else {
+		s.basicValidTag = nil
+		s.basicTagReady = false
+	}
+	return nil
+}
+
+func computeBasicTag(key []byte, user, pass string) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(user))
+	mac.Write([]byte{0})
+	mac.Write([]byte(pass))
+	return mac.Sum(nil)
 }
 
 type Snapshot struct {

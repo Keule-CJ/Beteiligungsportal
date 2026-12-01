@@ -1,10 +1,10 @@
 package server
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -30,6 +30,11 @@ type Server struct {
 }
 
 func New(st *store.Store, authMgr *auth.Manager, hub *sse.Hub, basicAuth BasicAuthConfig, indexHTML []byte) *Server {
+	if basicAuth.Enabled {
+		if err := st.SeedBasicAuth(basicAuth.Username, basicAuth.Password); err != nil {
+			log.Printf("warn: seed basic auth failed: %v", err)
+		}
+	}
 	s := &Server{
 		store:     st,
 		authMgr:   authMgr,
@@ -49,9 +54,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if s.basicAuth.Enabled && r.URL.Path != "/healthz" {
 		user, pass, ok := r.BasicAuth()
-		userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(s.basicAuth.Username)) == 1
-		passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(s.basicAuth.Password)) == 1
-		if !ok || !userMatch || !passMatch {
+		if !ok || !s.store.VerifyBasicAuth(user, pass) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Welldone Portal", charset="UTF-8"`)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
@@ -69,6 +72,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("POST /api/auth/pin", s.requireAdmin(s.handleAuthPin))
+	s.mux.HandleFunc("POST /api/auth/user-password", s.requireAdmin(s.handleAuthUserPassword))
 
 	s.mux.HandleFunc("GET /api/state", s.handleGetState)
 	s.mux.HandleFunc("GET /api/events", s.handleEvents)
@@ -107,8 +111,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{
-		"isAdmin": s.authMgr.IsAdminRequest(r),
+	writeJSON(w, http.StatusOK, map[string]any{
+		"isAdmin":          s.authMgr.IsAdminRequest(r),
+		"basicAuthEnabled": s.basicAuth.Enabled,
+		"basicAuthUser":    s.store.BasicAuthUsername(),
 	})
 }
 
@@ -174,6 +180,49 @@ func (s *Server) handleAuthPin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.basicAuth.Enabled {
+		writeErr(w, http.StatusBadRequest, "Besucher-Passwortschutz (Basic Auth) ist deaktiviert.")
+		return
+	}
+	var body struct {
+		CurrentPin  string `json:"currentPin"`
+		Username    string `json:"username"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := decodeJSON(w, r, 64*1024, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "Ungültige Anfrage.")
+		return
+	}
+	newPass := strings.TrimSpace(body.NewPassword)
+	if len(newPass) < 4 {
+		writeErr(w, http.StatusBadRequest, "Neues Passwort muss mindestens 4 Zeichen haben.")
+		return
+	}
+	username := strings.TrimSpace(body.Username)
+	if strings.ContainsAny(username, ":\r\n\x00") {
+		writeErr(w, http.StatusBadRequest, "Benutzername darf keinen Doppelpunkt enthalten.")
+		return
+	}
+	err := s.store.ChangeBasicAuth(body.CurrentPin, username, newPass)
+	if errors.Is(err, auth.ErrInvalidPin) {
+		writeErr(w, http.StatusUnauthorized, "Falsches aktuelles Admin-Passwort.")
+		return
+	}
+	if errors.Is(err, auth.ErrWeakPin) {
+		writeErr(w, http.StatusBadRequest, "Neues Passwort muss mindestens 4 Zeichen haben.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "Besucher-Passwort konnte nicht gespeichert werden.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"basicAuthUser": s.store.BasicAuthUsername(),
+	})
 }
 
 func (s *Server) handleGetState(w http.ResponseWriter, _ *http.Request) {
