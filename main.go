@@ -46,6 +46,7 @@ func main() {
 		Username: envOr("BASIC_AUTH_USER", "welldone"),
 		Password: basicPass,
 	}
+	fxWebhookSecret := strings.TrimSpace(os.Getenv("FX_WEBHOOK_SECRET"))
 
 	st, sessionSecret, err := store.Open(dataDir, initialPin, envSecret)
 	if err != nil {
@@ -64,7 +65,7 @@ func main() {
 
 	authMgr := auth.NewManager(sessionSecret)
 	hub := sse.NewHub()
-	srvHandler := server.New(st, authMgr, hub, basicAuth, indexHTML)
+	srvHandler := server.New(st, authMgr, hub, basicAuth, fxWebhookSecret, indexHTML)
 
 	httpSrv := &http.Server{
 		Handler:           srvHandler,

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 
@@ -21,27 +23,29 @@ type BasicAuthConfig struct {
 }
 
 type Server struct {
-	store     *store.Store
-	authMgr   *auth.Manager
-	hub       *sse.Hub
-	basicAuth BasicAuthConfig
-	index     []byte
-	mux       *http.ServeMux
+	store           *store.Store
+	authMgr         *auth.Manager
+	hub             *sse.Hub
+	basicAuth       BasicAuthConfig
+	fxWebhookSecret string
+	index           []byte
+	mux             *http.ServeMux
 }
 
-func New(st *store.Store, authMgr *auth.Manager, hub *sse.Hub, basicAuth BasicAuthConfig, indexHTML []byte) *Server {
+func New(st *store.Store, authMgr *auth.Manager, hub *sse.Hub, basicAuth BasicAuthConfig, fxWebhookSecret string, indexHTML []byte) *Server {
 	if basicAuth.Enabled {
 		if err := st.SeedBasicAuth(basicAuth.Username, basicAuth.Password); err != nil {
 			log.Printf("warn: seed basic auth failed: %v", err)
 		}
 	}
 	s := &Server{
-		store:     st,
-		authMgr:   authMgr,
-		hub:       hub,
-		basicAuth: basicAuth,
-		index:     indexHTML,
-		mux:       http.NewServeMux(),
+		store:           st,
+		authMgr:         authMgr,
+		hub:             hub,
+		basicAuth:       basicAuth,
+		fxWebhookSecret: strings.TrimSpace(fxWebhookSecret),
+		index:           indexHTML,
+		mux:             http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -52,7 +56,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("Referrer-Policy", "same-origin")
 
-	if s.basicAuth.Enabled && r.URL.Path != "/healthz" {
+	if s.basicAuth.Enabled && r.URL.Path != "/healthz" && r.URL.Path != "/api/webhooks/fx-rate" {
 		user, pass, ok := r.BasicAuth()
 		if !ok || !s.store.VerifyBasicAuth(user, pass) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Welldone Portal", charset="UTF-8"`)
@@ -76,6 +80,8 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/state", s.handleGetState)
 	s.mux.HandleFunc("GET /api/events", s.handleEvents)
+
+	s.mux.HandleFunc("POST /api/webhooks/fx-rate", s.handleFXRateWebhook)
 
 	s.mux.HandleFunc("POST /api/actions/fx-rate", s.requireAdmin(s.handleFXRate))
 	s.mux.HandleFunc("POST /api/actions/deposit", s.requireAdmin(s.handleDeposit))
@@ -270,6 +276,74 @@ func (s *Server) handleFXRate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mutateAndBroadcast(w, "fx-rate", func(st *portfolio.State) error {
 		return portfolio.ApplyFXRate(st, req)
+	})
+}
+
+func extractWebhookSecret(r *http.Request) string {
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+		if tok := strings.TrimSpace(authHdr[7:]); tok != "" {
+			return tok
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("X-Webhook-Secret"))
+}
+
+func (s *Server) handleFXRateWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.fxWebhookSecret == "" {
+		writeErr(w, http.StatusServiceUnavailable, "FX-Webhook ist nicht konfiguriert.")
+		return
+	}
+	provided := extractWebhookSecret(r)
+	if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(s.fxWebhookSecret)) != 1 {
+		writeErr(w, http.StatusUnauthorized, "Ungültiges Webhook-Secret.")
+		return
+	}
+
+	var req portfolio.FXRateReq
+	if err := decodeJSON(w, r, 64*1024, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Ungültiges JSON.")
+		return
+	}
+	if math.IsNaN(req.EurToUsd) || math.IsInf(req.EurToUsd, 0) || req.EurToUsd < 0.1 || req.EurToUsd > 10.0 {
+		writeErr(w, http.StatusBadRequest, "Wechselkurs muss zwischen 0.1 und 10.0 liegen.")
+		return
+	}
+
+	snap, err := s.store.Mutate("fx-webhook", func(st *portfolio.State) error {
+		if math.Abs(st.Meta.EurToUsd-req.EurToUsd) < 1e-9 {
+			return store.ErrNoChange
+		}
+		prevUnsaved := st.Meta.UnsavedChanges
+		if err := portfolio.ApplyFXRate(st, req); err != nil {
+			return err
+		}
+		st.Meta.UnsavedChanges = prevUnsaved
+		return nil
+	})
+	if errors.Is(err, store.ErrNoChange) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"changed":  false,
+			"rev":      snap.Rev,
+			"eurToUsd": snap.State.Meta.EurToUsd,
+		})
+		return
+	}
+	if err != nil {
+		if errors.Is(err, portfolio.ErrInvalidInput) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "Speichern fehlgeschlagen.")
+		return
+	}
+
+	s.hub.Broadcast(snap)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"changed":  true,
+		"rev":      snap.Rev,
+		"eurToUsd": snap.State.Meta.EurToUsd,
 	})
 }
 

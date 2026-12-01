@@ -390,6 +390,8 @@ func computeBasicTag(key []byte, user, pass string) []byte {
 	return mac.Sum(nil)
 }
 
+var ErrNoChange = errors.New("no state change")
+
 type Snapshot struct {
 	Rev   int64           `json:"rev"`
 	State portfolio.State `json:"state"`
@@ -412,6 +414,12 @@ func (s *Store) Mutate(action string, fn func(*portfolio.State) error) (Snapshot
 
 	candidate := cloneState(s.state)
 	if err := fn(&candidate); err != nil {
+		if errors.Is(err, ErrNoChange) {
+			return Snapshot{
+				Rev:   s.rev,
+				State: cloneState(s.state),
+			}, ErrNoChange
+		}
 		return Snapshot{}, err
 	}
 	candidate = portfolio.NormalizeState(candidate, false)

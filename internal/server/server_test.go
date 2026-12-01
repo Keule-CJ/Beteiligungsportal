@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"welldone/internal/auth"
 	"welldone/internal/server"
@@ -31,6 +33,11 @@ func (t *basicAuthTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 func setupTestServer(t *testing.T) (*httptest.Server, *store.Store, string) {
 	t.Helper()
+	return setupTestServerWithWebhook(t, "")
+}
+
+func setupTestServerWithWebhook(t *testing.T, fxSecret string) (*httptest.Server, *store.Store, string) {
+	t.Helper()
 	dir := t.TempDir()
 	st, secret, err := store.Open(dir, "testpin2026", "")
 	if err != nil {
@@ -48,7 +55,7 @@ func setupTestServer(t *testing.T) (*httptest.Server, *store.Store, string) {
 		Password: "visitor-password",
 	}
 
-	srv := server.New(st, authMgr, hub, basicCfg, []byte("<html><body>Welldone</body></html>"))
+	srv := server.New(st, authMgr, hub, basicCfg, fxSecret, []byte("<html><body>Welldone</body></html>"))
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
 	return ts, st, dir
@@ -337,7 +344,7 @@ func TestChangeBasicAuthUserAndPasswordPersists(t *testing.T) {
 		Enabled:  true,
 		Username: "portal",
 		Password: "visitor-password",
-	}, []byte("<html><body>Welldone</body></html>"))
+	}, "", []byte("<html><body>Welldone</body></html>"))
 	ts2 := httptest.NewServer(srv2)
 	defer ts2.Close()
 
@@ -363,5 +370,156 @@ func TestChangeBasicAuthUserAndPasswordPersists(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on restarted server for new creds, got %d", resp.StatusCode)
+	}
+}
+
+func TestFXRateWebhook(t *testing.T) {
+	// 1. Disabled when FX_WEBHOOK_SECRET is unset (fails closed without Basic Auth challenge)
+	tsDisabled, _, _ := setupTestServerWithWebhook(t, "")
+	resp, err := http.Post(tsDisabled.URL+"/api/webhooks/fx-rate", "application/json", strings.NewReader(`{"eurToUsd":1.10}`))
+	if err != nil {
+		t.Fatalf("post to disabled webhook failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when FX_WEBHOOK_SECRET is unset, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("WWW-Authenticate") != "" {
+		t.Fatalf("expected webhook route to bypass Basic Auth challenge")
+	}
+
+	// 2. Enabled webhook server (no Basic Auth required on webhook requests)
+	const secret = "super-secret-fx-token"
+	ts, st, _ := setupTestServerWithWebhook(t, secret)
+
+	postWebhook := func(headerKey, headerVal, body string) *http.Response {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/webhooks/fx-rate", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request failed: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if headerKey != "" {
+			req.Header.Set(headerKey, headerVal)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("webhook request failed: %v", err)
+		}
+		return r
+	}
+
+	// Missing / invalid secret -> 401
+	for _, tc := range []struct {
+		k string
+		v string
+	}{
+		{"", ""},
+		{"Authorization", "Bearer wrong-token"},
+		{"X-Webhook-Secret", "wrong-token"},
+	} {
+		r := postWebhook(tc.k, tc.v, `{"eurToUsd":1.11}`)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for auth (%q=%q), got %d", tc.k, tc.v, r.StatusCode)
+		}
+	}
+
+	// Invalid payloads -> 400
+	for _, badBody := range []string{
+		`{not-json`,
+		`{}`,
+		`{"eurToUsd": 0}`,
+		`{"eurToUsd": -1.2}`,
+		`{"eurToUsd": 0.05}`,
+		`{"eurToUsd": 10.5}`,
+	} {
+		r := postWebhook("Authorization", "Bearer "+secret, badBody)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for body %s, got %d", badBody, r.StatusCode)
+		}
+	}
+
+	// Connect an SSE client (authenticated via Basic Auth) to observe live broadcasts
+	sseClient := &http.Client{
+		Transport: &basicAuthTransport{base: http.DefaultTransport, user: "portal", pass: "visitor-password"},
+	}
+	sseResp, err := sseClient.Get(ts.URL + "/api/events")
+	if err != nil {
+		t.Fatalf("connect sse failed: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/events, got %d", sseResp.StatusCode)
+	}
+
+	eventsCh := make(chan store.Snapshot, 8)
+	go func() {
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "data: ") {
+				var snap store.Snapshot
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &snap); err == nil {
+					eventsCh <- snap
+				}
+			}
+		}
+	}()
+
+	// Initial SSE snapshot
+	select {
+	case initSnap := <-eventsCh:
+		if initSnap.Rev != 1 {
+			t.Fatalf("expected initial rev 1, got %d", initSnap.Rev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SSE state")
+	}
+
+	// Valid update via Authorization: Bearer <secret>
+	r := postWebhook("Authorization", "Bearer "+secret, `{"eurToUsd": 1.125}`)
+	var res struct {
+		OK       bool    `json:"ok"`
+		Changed  bool    `json:"changed"`
+		Rev      int64   `json:"rev"`
+		EurToUsd float64 `json:"eurToUsd"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
+		t.Fatalf("decode webhook response: %v", err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK || !res.OK || !res.Changed || res.Rev != 2 || res.EurToUsd != 1.125 {
+		t.Fatalf("unexpected webhook update response: status=%d body=%+v", r.StatusCode, res)
+	}
+	if gotUnsaved := st.Snapshot().State.Meta.UnsavedChanges; gotUnsaved != 0 {
+		t.Fatalf("expected automated webhook not to mark unsavedChanges dirty, got %d", gotUnsaved)
+	}
+
+	// Verify SSE broadcast delivered the updated FX rate
+	select {
+	case snap := <-eventsCh:
+		if snap.Rev != 2 || snap.State.Meta.EurToUsd != 1.125 {
+			t.Fatalf("unexpected SSE broadcast snapshot: %+v", snap)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE broadcast after FX webhook update")
+	}
+
+	// Idempotent no-op when rate hasn't changed (also testing X-Webhook-Secret header)
+	r = postWebhook("X-Webhook-Secret", secret, `{"eurToUsd": 1.125}`)
+	if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
+		t.Fatalf("decode idempotent webhook response: %v", err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK || !res.OK || res.Changed || res.Rev != 2 || res.EurToUsd != 1.125 {
+		t.Fatalf("unexpected idempotent webhook response: status=%d body=%+v", r.StatusCode, res)
+	}
+
+	// Ensure no duplicate SSE broadcast was emitted on idempotent no-op
+	select {
+	case extra := <-eventsCh:
+		t.Fatalf("expected no SSE broadcast on idempotent FX webhook call, got rev=%d", extra.Rev)
+	case <-time.After(150 * time.Millisecond):
 	}
 }
